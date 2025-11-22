@@ -8,7 +8,7 @@ import torchvision
 import pytorch_lightning as pl
 import warmup_scheduler
 import numpy as np
-
+from comet_ml import Experiment
 from utils import get_model, get_dataset, get_experiment_name, get_criterion
 from da import CutMix, MixUp
 
@@ -58,9 +58,18 @@ if not args.gpus:
 if args.mlp_hidden != args.hidden*4:
     print(f"[INFO] In original paper, mlp_hidden(CURRENT:{args.mlp_hidden}) is set to: {args.hidden*4}(={args.hidden}*4)")
 
-train_ds, test_ds = get_dataset(args)
+# 获取原始数据集
+train_ds_full, test_ds = get_dataset(args)
+
+# 从完整训练集中划分训练集和验证集 (90% 训练, 10% 验证)
+train_size = int(0.9 * len(train_ds_full))
+val_size = len(train_ds_full) - train_size
+train_ds, val_ds = torch.utils.data.random_split(train_ds_full, [train_size, val_size])
+
+# 创建三个数据加载器
 train_dl = torch.utils.data.DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=True)
-test_dl = torch.utils.data.DataLoader(test_ds, batch_size=args.eval_batch_size, num_workers=args.num_workers, pin_memory=True)
+val_dl = torch.utils.data.DataLoader(val_ds, batch_size=args.eval_batch_size, num_workers=args.num_workers, pin_memory=True)
+test_dl = torch.utils.data.DataLoader(test_ds, batch_size=args.eval_batch_size, num_workers=args.num_workers, pin_memory=True) # 保留用于最终测试
 
 class Net(pl.LightningModule):
     def __init__(self, hparams):
@@ -110,8 +119,7 @@ class Net(pl.LightningModule):
         return loss
 
     def training_epoch_end(self, outputs):
-        self.log("lr", self.optimizer.param_groups[0]["lr"], on_epoch=self.current_epoch)
-
+        self.log("lr", self.optimizer.param_groups[0]["lr"], on_epoch=True)
     def validation_step(self, batch, batch_idx):
         img, label = batch
         out = self(img)
@@ -147,8 +155,10 @@ if __name__ == "__main__":
         )
         refresh_rate = 1
     net = Net(args)
-    trainer = pl.Trainer(precision=args.precision,fast_dev_run=args.dry_run, gpus=args.gpus, benchmark=args.benchmark, logger=logger, max_epochs=args.max_epochs, weights_summary="full", progress_bar_refresh_rate=refresh_rate)
-    trainer.fit(model=net, train_dataloader=train_dl, val_dataloaders=test_dl)
+    trainer = pl.Trainer(precision=args.precision, fast_dev_run=args.dry_run, devices=1, accelerator="gpu",
+                         benchmark=args.benchmark, logger=logger, max_epochs=args.max_epochs, weights_summary="full",
+                         progress_bar_refresh_rate=refresh_rate)
+    trainer.fit(model=net, train_dataloaders=train_dl, val_dataloaders=val_dl)
     if not args.dry_run:
         model_path = f"weights/{experiment_name}.pth"
         torch.save(net.state_dict(), model_path)
